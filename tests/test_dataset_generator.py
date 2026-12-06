@@ -6,10 +6,11 @@ import numpy as np
 import pytest
 
 from tactile.generator.dataset_generator import ContactEvent, DatasetGenerator
+from tactile.generator.random_events import generate_random_events
 from tactile.hand_layout import Pad
 
 
-def test_generate_frames_renders_explicit_contact_event():
+def test_generate_data_renders_explicit_contact_event():
     event = ContactEvent(
         pad=Pad.INDEX_TIP,
         start=0.1,
@@ -19,7 +20,7 @@ def test_generate_frames_renders_explicit_contact_event():
         center=(5.0, 5.0),
     )
 
-    frames = DatasetGenerator().generate_frames(10, fs=10, events=[event], seed=2, noise_std=0)
+    frames = DatasetGenerator().generate_data(10, fs=10, events=[event], seed=2, noise_std=0)
 
     assert frames.shape == (10, 20, 10, 10)
     assert frames.dtype == np.uint16
@@ -31,14 +32,14 @@ def test_generate_frames_renders_explicit_contact_event():
     assert int(frames.max()) <= 4095
 
 
-def test_generate_frames_is_reproducible_for_seed():
+def test_generate_data_is_reproducible_for_seed():
     generator = DatasetGenerator()
-    first = generator.generate_frames(100, seed=123)
-    second = generator.generate_frames(100, seed=123)
+    first = generator.generate_data(100, seed=123)
+    second = generator.generate_data(100, seed=123)
     np.testing.assert_array_equal(first, second)
     
 
-def test_generate_frames_applies_ramp_envelope():
+def test_generate_data_applies_ramp_envelope():
     event = ContactEvent(
         pad=Pad.INDEX_TIP,
         start=2 / 32,
@@ -48,7 +49,7 @@ def test_generate_frames_applies_ramp_envelope():
         center=(5.0, 5.0),
     )
 
-    frames = DatasetGenerator().generate_frames(
+    frames = DatasetGenerator().generate_data(
         24, fs=32, events=[event], noise_std=0
     )
     center_pressure = frames[:, Pad.INDEX_TIP, 5, 5]
@@ -79,7 +80,7 @@ def test_pressure_profiles_ramp_in_or_out(
         pressure_profile=pressure_profile,
     )
 
-    frames = DatasetGenerator().generate_frames(
+    frames = DatasetGenerator().generate_data(
         24, fs=32, events=[event], noise_std=0
     )
     center_pressure = frames[:, Pad.INDEX_TIP, 5, 5]
@@ -99,7 +100,7 @@ def test_tapping_pressure_rises_then_falls():
         pressure_profile="tapping",
     )
 
-    frames = DatasetGenerator().generate_frames(
+    frames = DatasetGenerator().generate_data(
         24, fs=32, events=[event], noise_std=0
     )
     center_pressure = frames[:, Pad.INDEX_TIP, 5, 5]
@@ -119,7 +120,7 @@ def test_invalid_pressure_profile_is_rejected():
     )
 
     with pytest.raises(ValueError, match="pressure_profile must be"):
-        DatasetGenerator().generate_frames(10, fs=10, events=[event])
+        DatasetGenerator().generate_data(10, fs=10, events=[event])
 
 
 def test_tap_to_slide_sequence_is_composed_over_time():
@@ -145,7 +146,7 @@ def test_tap_to_slide_sequence_is_composed_over_time():
         pressure_profile="hold",
     )
 
-    frames = DatasetGenerator().generate_frames(
+    frames = DatasetGenerator().generate_data(
         10, fs=10, events=[tap, slide], noise_std=0
     )
 
@@ -174,7 +175,7 @@ def test_pressing_while_sliding_combines_profiles():
         pressure_profile="pressing",
     )
 
-    frames = DatasetGenerator().generate_frames(
+    frames = DatasetGenerator().generate_data(
         10, fs=10, events=[event], noise_std=0
     )
 
@@ -216,7 +217,7 @@ def test_tap_to_rotation_sequence_is_composed_over_time():
         pressure_profile="hold",
     )
 
-    frames = DatasetGenerator().generate_frames(
+    frames = DatasetGenerator().generate_data(
         10, fs=10, events=[tap, rotation], noise_std=0
     )
 
@@ -244,7 +245,7 @@ def test_hold_keeps_patch_at_same_center():
         contact_type="hold",
     )
 
-    frames = DatasetGenerator().generate_frames(
+    frames = DatasetGenerator().generate_data(
         10, fs=10, events=[event], noise_std=0
     )
 
@@ -268,7 +269,7 @@ def test_sliding_moves_patch_from_start_to_end():
         end_center=(7.0, 7.0),
     )
 
-    frames = DatasetGenerator().generate_frames(
+    frames = DatasetGenerator().generate_data(
         10, fs=10, events=[event], noise_std=0
     )
 
@@ -302,7 +303,7 @@ def test_rotation_moves_patch_around_center():
         rotation_radius=2.0,
     )
 
-    frames = DatasetGenerator().generate_frames(
+    frames = DatasetGenerator().generate_data(
         10, fs=10, events=[event], noise_std=0
     )
 
@@ -330,7 +331,7 @@ def test_sliding_requires_end_center():
     )
 
     with pytest.raises(ValueError, match="require end_center"):
-        DatasetGenerator().generate_frames(10, fs=10, events=[event])
+        DatasetGenerator().generate_data(10, fs=10, events=[event])
 
 
 def test_invalid_contact_type_is_rejected():
@@ -343,17 +344,17 @@ def test_invalid_contact_type_is_rejected():
     )
 
     with pytest.raises(ValueError, match="contact_type must be"):
-        DatasetGenerator().generate_frames(10, fs=10, events=[event])
+        DatasetGenerator().generate_data(10, fs=10, events=[event])
 
 
 def test_random_events_include_motion_and_pressure_choices():
-    _, events = DatasetGenerator()._synthesize(
+    events = generate_random_events(
         100,
         fs=100,
-        n_events=100,
-        events=None,
+        frame_shape=(20, 10, 10),
+        adc_max=4095,
+        count=100,
         seed=123,
-        noise_std=0,
     )
 
     assert len(events) == 100
@@ -364,9 +365,12 @@ def test_random_events_include_motion_and_pressure_choices():
     assert any(event.pressure_profile == "tapping" for event in events)
 
 
-def test_generate_frames_rejects_conflicting_event_options():
-    with pytest.raises(ValueError, match="either events or n_events"):
-        DatasetGenerator().generate_frames(20, events=[], n_events=1)
+def test_generate_data_accepts_no_events_and_optional_path():
+    generator = DatasetGenerator()
+    frames = generator.generate_data(20, fs=10, seed=123, noise_std=0)
+
+    assert frames.shape == (20, 20, 10, 10)
+    assert int(frames.max()) == 0
 
 
 def test_week_one_frames_are_accepted():

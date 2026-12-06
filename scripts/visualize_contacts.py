@@ -183,7 +183,7 @@ def main() -> None:
     else:
         events = (build_event(args.contact),)
 
-    frames = DatasetGenerator().generate_frames(
+    frames = DatasetGenerator().generate_data(
         args.frames,
         fs=args.fs,
         events=events,

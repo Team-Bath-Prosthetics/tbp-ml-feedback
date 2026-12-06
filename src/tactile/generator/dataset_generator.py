@@ -60,8 +60,7 @@ class DatasetGenerator:
         num_frames: int,
         *, # pass by name explicitly
         fs: float,
-        n_events: int | None, # generator creates n random events
-        events: Sequence[ContactEvent] | None, # user-specified events (use either this or n_events, not both)
+        events: Sequence[ContactEvent] | None,
         seed: int | None,
         noise_std: float,
     ) -> tuple[np.ndarray, tuple[ContactEvent, ...]]:
@@ -71,12 +70,6 @@ class DatasetGenerator:
             raise ValueError("fs must be a positive, finite sampling rate")
         if not isinstance(noise_std, (int, float)) or not np.isfinite(noise_std) or noise_std < 0:
             raise ValueError("noise_std must be a finite, non-negative value")
-        if events is not None and n_events is not None:
-            raise ValueError("provide either events or n_events, not both")
-        if n_events is not None and (
-            not isinstance(n_events, int) or isinstance(n_events, bool) or n_events < 0
-        ):
-            raise ValueError("n_events must be a non-negative integer")
 
         frame_shape = self.frame_shape or FRAME_SHAPE
         if len(frame_shape) != 3 or frame_shape[0] != NUM_PADS:
@@ -85,66 +78,7 @@ class DatasetGenerator:
         rng = np.random.default_rng(seed)
         recording_duration = num_frames / fs # time of recording in seconds
 
-        if events is None:
-            count = 3 if n_events is None else n_events # generates 3 random events if neither events nor n_events is specified
-            sampled_events = []
-            for _ in range(count):
-                max_duration = min(0.8, recording_duration)
-                if max_duration <= 0:
-                    raise ValueError("recording duration must allow at least one frame")
-
-                pressure_profile = str(rng.choice(("hold", "tapping", "pressing", "easing")))
-                if pressure_profile == "tapping":
-                    max_tap_duration = min(max_duration, 0.15)
-                    min_tap_duration = min(0.05, max_tap_duration)
-                    duration = float(rng.uniform(min_tap_duration, max_tap_duration)) if max_tap_duration > min_tap_duration else max_tap_duration
-                else:
-                    min_duration = min(0.15, max_duration)
-                    duration = float(rng.uniform(min_duration, max_duration)) if max_duration > min_duration else max_duration
-
-                latest_start = max(0.0, recording_duration - duration)
-                start = float(rng.uniform(0.0, latest_start)) if latest_start > 0 else 0.0
-                center_row = float(rng.uniform(0.0, height - 1))
-                center_column = float(rng.uniform(0.0, width - 1))
-                contact_type = str(rng.choice(("hold", "sliding", "rotation")))
-
-                end_center = None
-                rotation_degrees = 360.0
-                rotation_radius = 2.0
-
-                if contact_type == "sliding":
-                    end_center = (
-                        float(rng.uniform(0.0, height - 1)),
-                        float(rng.uniform(0.0, width - 1)),
-                    )
-                elif contact_type == "rotation":
-                    rotation_degrees = float(rng.choice((-360.0, -180.0, 180.0, 360.0)))
-                    max_radius = min(
-                        center_row,
-                        height - 1 - center_row,
-                        center_column,
-                        width - 1 - center_column,
-                    )
-                    rotation_radius = float(rng.uniform(0.0, max(0.0, max_radius)))
-
-                sampled_events.append(
-                    ContactEvent(
-                        pad=Pad(int(rng.integers(NUM_PADS))),
-                        start=start,
-                        duration=duration,
-                        intensity=float(rng.uniform(0.50, 0.80) * self.adc_max),
-                        size=float(rng.uniform(0.7, 2.0)),
-                        center=(center_row, center_column),
-                        contact_type=contact_type,
-                        end_center=end_center,
-                        rotation_degrees=rotation_degrees,
-                        rotation_radius=rotation_radius,
-                        pressure_profile=pressure_profile,
-                    )
-                )
-            resolved_events = tuple(sampled_events)
-        else:
-            resolved_events = tuple(events)
+        resolved_events = tuple(events or ())
 
         rows, columns = np.mgrid[0:height, 0:width] # used later when calculating pressure 
         times = np.arange(num_frames, dtype=np.float64) / fs # time array [0.00, 0.01, 0.02, ..., recording_duration]
@@ -255,68 +189,45 @@ class DatasetGenerator:
         quantized = np.clip(np.rint(frames), 0, self.adc_max).astype(np.uint16)
         return quantized, tuple(normalized_events)
 
-    def generate_frames(
+    def generate_data(
         self,
         num_frames: int,
         *,
         fs: float = DEFAULT_FS,
-        n_events: int | None = None,
         events: Sequence[ContactEvent] | None = None,
         seed: int | None = None,
         noise_std: float = 2.0,
-    ) -> np.ndarray:
-        """Generate ``(T, *frame_shape)`` uint16 frames with seeded contact events.
-
-        If ``events`` is omitted, three random contact events are generated by
-        default. Event ``size`` is the spatial Gaussian's standard deviation
-        in sensor cells; event ``intensity`` is its peak ADC-count increase.
-        """
-        frames, _ = self._synthesize(
-            num_frames,
-            fs=fs,
-            n_events=n_events,
-            events=events,
-            seed=seed,
-            noise_std=noise_std,
-        )
-        return frames
-
-    def generate_dataset(
-        self,
-        path: str | Path,
-        num_frames: int,
-        *,
-        fs: float = DEFAULT_FS,
-        n_events: int | None = None,
-        events: Sequence[ContactEvent] | None = None,
-        seed: int | None = None,
-        noise_std: float = 2.0,
+        path: str | Path | None = None,
         meta: Mapping[str, Any] | None = None,
     ) -> np.ndarray:
-        """Generate frames, record simulation settings in metadata, and delegate saving."""
+        """Generate frames and optionally save them to ``path``.
+
+        Events are supplied explicitly as ``ContactEvent`` values. For random
+        events, use ``generate_random_events`` before calling this method.
+        """
         if meta is not None and not isinstance(meta, Mapping):
             raise TypeError("meta must be a mapping or None")
         frames, resolved_events = self._synthesize(
             num_frames,
             fs=fs,
-            n_events=n_events,
             events=events,
             seed=seed,
             noise_std=noise_std,
         )
-        settings = {
-            "generator": "synthetic_contact_v1",
-            "seed": seed,
-            "num_frames": num_frames,
-            "fs": float(fs),
-            "noise_std": float(noise_std),
-            "events": [
-                {**asdict(event), "pad": event.pad.name}
-                for event in resolved_events
-            ],
-        }
-        recording_meta = {**(dict(meta) if meta is not None else {}), **settings}
-        self.save_dataset(frames, path, fs=fs, meta=recording_meta)
+        if path is not None:
+            settings = {
+                "generator": "synthetic_contact_v1",
+                "seed": seed,
+                "num_frames": num_frames,
+                "fs": float(fs),
+                "noise_std": float(noise_std),
+                "events": [
+                    {**asdict(event), "pad": event.pad.name}
+                    for event in resolved_events
+                ],
+            }
+            recording_meta = {**(dict(meta) if meta is not None else {}), **settings}
+            self.save_dataset(frames, path, fs=fs, meta=recording_meta)
         return frames
 
     def validate_frames(self, frames: np.ndarray) -> np.ndarray:
@@ -364,4 +275,4 @@ class DatasetGenerator:
 if __name__ == "__main__":
     gen = DatasetGenerator((20, 10, 10))
     events = [ContactEvent(1, 0.1, 5, 4000, size=2), ContactEvent(2, 0.1, 5, 4000, size=2), ContactEvent(3, 0.1, 5, 4000, size=2)]
-    gen.generate_dataset("testDs.npz", 100, events=events)
+    gen.generate_data(100, path="testDs.npz", events=events)
