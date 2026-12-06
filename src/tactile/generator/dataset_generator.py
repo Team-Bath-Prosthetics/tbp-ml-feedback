@@ -31,6 +31,7 @@ class ContactEvent:
     end_center: tuple[float, float] | None = None
     rotation_degrees: float = 360.0
     rotation_radius: float = 2.0
+    pressure_profile: str = "hold"
 
 
 class DatasetGenerator:
@@ -88,23 +89,57 @@ class DatasetGenerator:
             count = 3 if n_events is None else n_events # generates 3 random events if neither events nor n_events is specified
             sampled_events = []
             for _ in range(count):
-                # generate random events between 0.15 and 0.8 seconds
                 max_duration = min(0.8, recording_duration)
-                min_duration = min(0.15, max_duration)
-                duration = float(rng.uniform(min_duration, max_duration)) if max_duration > min_duration else max_duration
+                if max_duration <= 0:
+                    raise ValueError("recording duration must allow at least one frame")
+
+                pressure_profile = str(rng.choice(("hold", "tapping", "pressing", "easing")))
+                if pressure_profile == "tapping":
+                    max_tap_duration = min(max_duration, 0.15)
+                    min_tap_duration = min(0.05, max_tap_duration)
+                    duration = float(rng.uniform(min_tap_duration, max_tap_duration)) if max_tap_duration > min_tap_duration else max_tap_duration
+                else:
+                    min_duration = min(0.15, max_duration)
+                    duration = float(rng.uniform(min_duration, max_duration)) if max_duration > min_duration else max_duration
+
                 latest_start = max(0.0, recording_duration - duration)
                 start = float(rng.uniform(0.0, latest_start)) if latest_start > 0 else 0.0
+                center_row = float(rng.uniform(0.0, height - 1))
+                center_column = float(rng.uniform(0.0, width - 1))
+                contact_type = str(rng.choice(("hold", "sliding", "rotation")))
+
+                end_center = None
+                rotation_degrees = 360.0
+                rotation_radius = 2.0
+
+                if contact_type == "sliding":
+                    end_center = (
+                        float(rng.uniform(0.0, height - 1)),
+                        float(rng.uniform(0.0, width - 1)),
+                    )
+                elif contact_type == "rotation":
+                    rotation_degrees = float(rng.choice((-360.0, -180.0, 180.0, 360.0)))
+                    max_radius = min(
+                        center_row,
+                        height - 1 - center_row,
+                        center_column,
+                        width - 1 - center_column,
+                    )
+                    rotation_radius = float(rng.uniform(0.0, max(0.0, max_radius)))
+
                 sampled_events.append(
                     ContactEvent(
                         pad=Pad(int(rng.integers(NUM_PADS))),
                         start=start,
                         duration=duration,
-                        intensity=float(rng.uniform(0.50, 0.80) * self.adc_max), # 40-80% of full scale
-                        size=float(rng.uniform(0.7, 2.0)), # standard deviation of the Gaussian patch
-                        center=(
-                            float(rng.uniform(0.0, max(0, height - 1))),
-                            float(rng.uniform(0.0, max(0, width - 1))),
-                        ),
+                        intensity=float(rng.uniform(0.50, 0.80) * self.adc_max),
+                        size=float(rng.uniform(0.7, 2.0)),
+                        center=(center_row, center_column),
+                        contact_type=contact_type,
+                        end_center=end_center,
+                        rotation_degrees=rotation_degrees,
+                        rotation_radius=rotation_radius,
+                        pressure_profile=pressure_profile,
                     )
                 )
             resolved_events = tuple(sampled_events)
@@ -132,6 +167,8 @@ class DatasetGenerator:
                 raise ValueError("event duration and size must be positive; intensity cannot be negative")
             if event.contact_type not in {"hold", "sliding", "rotation"}:
                 raise ValueError("contact_type must be 'hold', 'sliding', or 'rotation'")
+            if event.pressure_profile not in {"hold", "tapping", "pressing", "easing"}:
+                raise ValueError("pressure_profile must be 'hold', 'tapping', 'pressing', or 'easing'")
 
             center = event.center or ((height - 1) / 2, (width - 1) / 2) # if nothing is passed as event.center then default to pad middle position
             if len(center) != 2 or not all(np.isfinite(value) for value in center):
@@ -160,12 +197,19 @@ class DatasetGenerator:
             active_times = times[active] # get the actual times where the event is active, e.g. [0.02, 0.03, 0.04, ...]
             if active_times.size:
                 progress = (active_times - event.start) / event.duration
-                ramp = min(event.duration * 0.2, 0.1)
-                envelope = np.clip(
-                    np.minimum(active_times - event.start, event_end - active_times) / ramp,
-                    0.0,
-                    1.0,
-                )
+                if event.pressure_profile == "hold":
+                    ramp = min(event.duration * 0.2, 0.1)
+                    envelope = np.clip(
+                        np.minimum(active_times - event.start, event_end - active_times) / ramp,
+                        0.0,
+                        1.0,
+                    )
+                elif event.pressure_profile == "tapping":
+                    envelope = np.sin(np.pi * progress)
+                elif event.pressure_profile == "pressing":
+                    envelope = progress
+                else:
+                    envelope = 1.0 - progress
 
                 if event.contact_type == "hold":
                     patch_rows = np.full(progress.shape, center_row) # e.g. [center_row, center_row, center_row, center_row, center_row]
@@ -204,6 +248,7 @@ class DatasetGenerator:
                     end_center=(float(event.end_center[0]), float(event.end_center[1])) if event.end_center is not None else None,
                     rotation_degrees=float(event.rotation_degrees),
                     rotation_radius=float(event.rotation_radius),
+                    pressure_profile=event.pressure_profile,
                 )
             )
 
