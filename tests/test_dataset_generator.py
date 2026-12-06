@@ -6,10 +6,11 @@ import numpy as np
 import pytest
 
 from tactile.generator.dataset_generator import ContactEvent, DatasetGenerator
+from tactile.generator.random_events import generate_random_events
 from tactile.hand_layout import Pad
 
 
-def test_generate_frames_renders_explicit_contact_event():
+def test_generate_data_renders_explicit_contact_event():
     event = ContactEvent(
         pad=Pad.INDEX_TIP,
         start=0.1,
@@ -19,7 +20,7 @@ def test_generate_frames_renders_explicit_contact_event():
         center=(5.0, 5.0),
     )
 
-    frames = DatasetGenerator().generate_frames(10, fs=10, events=[event], seed=2, noise_std=0)
+    frames = DatasetGenerator().generate_data(10, fs=10, events=[event], seed=2, noise_std=0)
 
     assert frames.shape == (10, 20, 10, 10)
     assert frames.dtype == np.uint16
@@ -31,14 +32,14 @@ def test_generate_frames_renders_explicit_contact_event():
     assert int(frames.max()) <= 4095
 
 
-def test_generate_frames_is_reproducible_for_seed():
+def test_generate_data_is_reproducible_for_seed():
     generator = DatasetGenerator()
-    first = generator.generate_frames(100, seed=123)
-    second = generator.generate_frames(100, seed=123)
+    first = generator.generate_data(100, seed=123)
+    second = generator.generate_data(100, seed=123)
     np.testing.assert_array_equal(first, second)
     
 
-def test_generate_frames_applies_ramp_envelope():
+def test_generate_data_applies_ramp_envelope():
     event = ContactEvent(
         pad=Pad.INDEX_TIP,
         start=2 / 32,
@@ -48,7 +49,7 @@ def test_generate_frames_applies_ramp_envelope():
         center=(5.0, 5.0),
     )
 
-    frames = DatasetGenerator().generate_frames(
+    frames = DatasetGenerator().generate_data(
         24, fs=32, events=[event], noise_std=0
     )
     center_pressure = frames[:, Pad.INDEX_TIP, 5, 5]
@@ -59,9 +60,317 @@ def test_generate_frames_applies_ramp_envelope():
     )
 
 
-def test_generate_frames_rejects_conflicting_event_options():
-    with pytest.raises(ValueError, match="either events or n_events"):
-        DatasetGenerator().generate_frames(20, events=[], n_events=1)
+@pytest.mark.parametrize(
+    ("pressure_profile", "expected_first", "expected_last"),
+    [
+        ("pressing", 0, 900),
+        ("easing", 960, 60),
+    ],
+)
+def test_pressure_profiles_ramp_in_or_out(
+    pressure_profile, expected_first, expected_last
+):
+    event = ContactEvent(
+        pad=Pad.INDEX_TIP,
+        start=2 / 32,
+        duration=16 / 32,
+        intensity=960,
+        size=1.0,
+        center=(5.0, 5.0),
+        pressure_profile=pressure_profile,
+    )
+
+    frames = DatasetGenerator().generate_data(
+        24, fs=32, events=[event], noise_std=0
+    )
+    center_pressure = frames[:, Pad.INDEX_TIP, 5, 5]
+
+    assert int(center_pressure[2]) == expected_first
+    assert int(center_pressure[17]) == expected_last
+
+
+def test_tapping_pressure_rises_then_falls():
+    event = ContactEvent(
+        pad=Pad.INDEX_TIP,
+        start=2 / 32,
+        duration=16 / 32,
+        intensity=960,
+        size=1.0,
+        center=(5.0, 5.0),
+        pressure_profile="tapping",
+    )
+
+    frames = DatasetGenerator().generate_data(
+        24, fs=32, events=[event], noise_std=0
+    )
+    center_pressure = frames[:, Pad.INDEX_TIP, 5, 5]
+
+    assert int(center_pressure[2]) == 0
+    assert int(center_pressure[10]) > int(center_pressure[5])
+    assert int(center_pressure[10]) > int(center_pressure[15])
+
+
+def test_invalid_pressure_profile_is_rejected():
+    event = ContactEvent(
+        pad=Pad.INDEX_TIP,
+        start=0.1,
+        duration=0.6,
+        intensity=1000,
+        pressure_profile="unknown",
+    )
+
+    with pytest.raises(ValueError, match="pressure_profile must be"):
+        DatasetGenerator().generate_data(10, fs=10, events=[event])
+
+
+def test_tap_to_slide_sequence_is_composed_over_time():
+    tap = ContactEvent(
+        pad=Pad.INDEX_TIP,
+        start=0.1,
+        duration=0.2,
+        intensity=800,
+        size=1.0,
+        center=(2.0, 2.0),
+        contact_type="hold",
+        pressure_profile="tapping",
+    )
+    slide = ContactEvent(
+        pad=Pad.INDEX_TIP,
+        start=0.3,
+        duration=0.4,
+        intensity=800,
+        size=1.0,
+        center=(2.0, 2.0),
+        end_center=(7.0, 7.0),
+        contact_type="sliding",
+        pressure_profile="hold",
+    )
+
+    frames = DatasetGenerator().generate_data(
+        10, fs=10, events=[tap, slide], noise_std=0
+    )
+
+    strongest_positions = []
+    for frame_index in range(2, 7):
+        pad_frame = frames[frame_index, Pad.INDEX_TIP]
+        strongest_row, strongest_column = np.unravel_index(
+            np.argmax(pad_frame), pad_frame.shape
+        )
+        strongest_positions.append((strongest_row, strongest_column))
+
+    assert strongest_positions[0] == (2, 2)
+    assert strongest_positions[-1] == (6, 6)
+
+
+def test_pressing_while_sliding_combines_profiles():
+    event = ContactEvent(
+        pad=Pad.INDEX_TIP,
+        start=0.1,
+        duration=0.6,
+        intensity=1000,
+        size=1.0,
+        center=(2.0, 2.0),
+        end_center=(7.0, 7.0),
+        contact_type="sliding",
+        pressure_profile="pressing",
+    )
+
+    frames = DatasetGenerator().generate_data(
+        10, fs=10, events=[event], noise_std=0
+    )
+
+    center_pressure = frames[:, Pad.INDEX_TIP].max(axis=(1, 2))
+    strongest_positions = []
+    for frame_index in range(2, 7):
+        pad_frame = frames[frame_index, Pad.INDEX_TIP]
+        strongest_row, strongest_column = np.unravel_index(
+            np.argmax(pad_frame), pad_frame.shape
+        )
+        strongest_positions.append((strongest_row, strongest_column))
+
+    assert center_pressure[2] < center_pressure[4] < center_pressure[6]
+    assert strongest_positions[0][0] <= strongest_positions[-1][0]
+    assert strongest_positions[0][1] <= strongest_positions[-1][1]
+
+
+def test_tap_to_rotation_sequence_is_composed_over_time():
+    tap = ContactEvent(
+        pad=Pad.INDEX_TIP,
+        start=0.1,
+        duration=0.2,
+        intensity=800,
+        size=1.0,
+        center=(5.0, 5.0),
+        contact_type="hold",
+        pressure_profile="tapping",
+    )
+    rotation = ContactEvent(
+        pad=Pad.INDEX_TIP,
+        start=0.3,
+        duration=0.4,
+        intensity=800,
+        size=1.0,
+        center=(5.0, 5.0),
+        contact_type="rotation",
+        rotation_degrees=180.0,
+        rotation_radius=2.0,
+        pressure_profile="hold",
+    )
+
+    frames = DatasetGenerator().generate_data(
+        10, fs=10, events=[tap, rotation], noise_std=0
+    )
+
+    tap_row, tap_column = np.unravel_index(
+        np.argmax(frames[2, Pad.INDEX_TIP]), (10, 10)
+    )
+    rotation_positions = []
+    for frame_index in range(4, 7):
+        pad_frame = frames[frame_index, Pad.INDEX_TIP]
+        row, column = np.unravel_index(np.argmax(pad_frame), pad_frame.shape)
+        rotation_positions.append((row, column))
+
+    assert (tap_row, tap_column) == (5, 5)
+    assert rotation_positions[0][1] > rotation_positions[-1][1]
+
+
+def test_hold_keeps_patch_at_same_center():
+    event = ContactEvent(
+        pad=Pad.INDEX_TIP,
+        start=0.1,
+        duration=0.6,
+        intensity=1000,
+        size=1.0,
+        center=(5.0, 5.0),
+        contact_type="hold",
+    )
+
+    frames = DatasetGenerator().generate_data(
+        10, fs=10, events=[event], noise_std=0
+    )
+
+    for frame_index in range(2, 7):
+        pad_frame = frames[frame_index, Pad.INDEX_TIP]
+        strongest_row, strongest_column = np.unravel_index(
+            np.argmax(pad_frame), pad_frame.shape
+        )
+        assert (strongest_row, strongest_column) == (5, 5)
+
+
+def test_sliding_moves_patch_from_start_to_end():
+    event = ContactEvent(
+        pad=Pad.INDEX_TIP,
+        start=0.1,
+        duration=0.6,
+        intensity=1000,
+        size=1.0,
+        center=(2.0, 2.0),
+        contact_type="sliding",
+        end_center=(7.0, 7.0),
+    )
+
+    frames = DatasetGenerator().generate_data(
+        10, fs=10, events=[event], noise_std=0
+    )
+
+    strongest_positions = []
+    for frame_index in range(2, 7):
+        pad_frame = frames[frame_index, Pad.INDEX_TIP]
+        strongest_row, strongest_column = np.unravel_index(
+            np.argmax(pad_frame), pad_frame.shape
+        )
+        strongest_positions.append((strongest_row, strongest_column))
+
+    assert strongest_positions[0] == (3, 3)
+    assert strongest_positions[-1] == (6, 6)
+    assert all( # checks if center row-column mvoes from (2,2) to (7,7)
+        strongest_positions[index][0] <= strongest_positions[index + 1][0]
+        and strongest_positions[index][1] <= strongest_positions[index + 1][1]
+        for index in range(len(strongest_positions) - 1)
+    )
+
+
+def test_rotation_moves_patch_around_center():
+    event = ContactEvent(
+        pad=Pad.INDEX_TIP,
+        start=0.1,
+        duration=0.6,
+        intensity=1000,
+        size=0.8,
+        center=(5.0, 5.0),
+        contact_type="rotation",
+        rotation_degrees=180.0,
+        rotation_radius=2.0,
+    )
+
+    frames = DatasetGenerator().generate_data(
+        10, fs=10, events=[event], noise_std=0
+    )
+
+    strongest_positions = []
+    for frame_index in range(2, 7):
+        pad_frame = frames[frame_index, Pad.INDEX_TIP]
+        strongest_row, strongest_column = np.unravel_index(
+            np.argmax(pad_frame), pad_frame.shape
+        )
+        strongest_positions.append((strongest_row, strongest_column))
+
+    assert strongest_positions[0] == (6, 7)
+    assert strongest_positions[2] == (7, 5)
+    assert strongest_positions[-1] == (6, 3)
+    assert strongest_positions[0][1] > strongest_positions[2][1] > strongest_positions[-1][1]
+
+
+def test_sliding_requires_end_center():
+    event = ContactEvent(
+        pad=Pad.INDEX_TIP,
+        start=0.1,
+        duration=0.6,
+        intensity=1000,
+        contact_type="sliding",
+    )
+
+    with pytest.raises(ValueError, match="require end_center"):
+        DatasetGenerator().generate_data(10, fs=10, events=[event])
+
+
+def test_invalid_contact_type_is_rejected():
+    event = ContactEvent(
+        pad=Pad.INDEX_TIP,
+        start=0.1,
+        duration=0.6,
+        intensity=1000,
+        contact_type="tapping",
+    )
+
+    with pytest.raises(ValueError, match="contact_type must be"):
+        DatasetGenerator().generate_data(10, fs=10, events=[event])
+
+
+def test_random_events_include_motion_and_pressure_choices():
+    events = generate_random_events(
+        100,
+        fs=100,
+        frame_shape=(20, 10, 10),
+        adc_max=4095,
+        count=100,
+        seed=123,
+    )
+
+    assert len(events) == 100
+    assert {event.contact_type for event in events} <= {"hold", "sliding", "rotation"}
+    assert {event.pressure_profile for event in events} <= {"hold", "tapping", "pressing", "easing"}
+    assert any(event.contact_type == "sliding" and event.end_center is not None for event in events)
+    assert any(event.contact_type == "rotation" for event in events)
+    assert any(event.pressure_profile == "tapping" for event in events)
+
+
+def test_generate_data_accepts_no_events_and_optional_path():
+    generator = DatasetGenerator()
+    frames = generator.generate_data(20, fs=10, seed=123, noise_std=0)
+
+    assert frames.shape == (20, 20, 10, 10)
+    assert int(frames.max()) == 0
 
 
 def test_week_one_frames_are_accepted():
