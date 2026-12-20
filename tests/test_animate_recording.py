@@ -13,7 +13,6 @@ def labelled_pads():
     """Each pad filled with its own index, so we can see where it ends up."""
     return np.broadcast_to(np.arange(NUM_PADS)[:, None, None], (NUM_PADS, 10, 10)).copy()
 
-
 def block(image, row, col):
     return image[row * 10:(row + 1) * 10, col * 10:(col + 1) * 10]
 
