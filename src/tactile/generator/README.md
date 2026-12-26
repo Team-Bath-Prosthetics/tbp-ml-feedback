@@ -22,19 +22,17 @@ software test input, not a validated physical model of the hardware.
 
 - Each contact names a pad, start time, duration, peak intensity, spatial size,
   and optional sensor-grid center.
-- The default is three random events per recording. Their duration is between
-  0.15 and 0.8 seconds, capped by the recording duration; their intensity and
-  spatial size are randomized. Pass `n_events` to change the number, or pass
-  explicit `ContactEvent` values with `events`.
+- Random event generation is separate from recording synthesis. Use
+  `generate_random_events(..., count=...)` to create explicit
+  `ContactEvent` values, then pass them to `generate_data` with `events`.
 - Use `seed` to make the same settings produce the same frames. `noise_std`
   controls the Gaussian background noise and defaults to 2 ADC counts.
-- `generate_dataset` records the seed, sampling rate, noise setting, and
+- `generate_data(..., path=...)` records the seed, sampling rate, noise setting, and
   resolved events in metadata, alongside any user-provided metadata.
 
 ## Generating and saving
 
-`generate_frames` returns a NumPy array and can be used without the storage
-API. `save_dataset` and `generate_dataset` delegate persistence to
+`generate_data` returns a NumPy array and optionally delegates persistence to
 `tactile.data_format.save_recording`; this shared writer is maintained
 separately and currently raises `NotImplementedError` until implemented.
 
@@ -61,8 +59,13 @@ event = ContactEvent(
 generator.validate_frames(frames)  # Can be used before shared storage is ready
 # After data_format.save_recording is implemented:
 # A relative path goes under the repo's data/ folder: <repo>/data/example.npz
-generator.save_dataset("example.npz", frames, fs=30.0,
-                       meta={"source": "week1_mock"})
+generator.generate_data(
+    100,
+    fs=30.0,
+    events=[event],
+    path="example.npz",
+    meta={"source": "week1_mock"},
+)
 ```
 
 Install the development dependencies and run the focused tests with
