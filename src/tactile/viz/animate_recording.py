@@ -6,9 +6,14 @@ import numpy as np
 from matplotlib.widgets import Button, Slider
 from tactile import data_format
 from tactile.data_format import ADC_MAX, FRAME_SHAPE
-from tactile.hand_layout import VIZ_GRID
+from tactile.hand_layout import HAND_OUTLINE, VIZ_GRID
 
-def animate_recording(frames, fs, name=None, show=True):
+def animate_recording(frames, fs, name=None, show=True, show_outline=False):
+    """
+    Animate a whole recording as a hand shaped heatmap, with a pause button and a frame slider
+    name is an optional title, show_outline=True draws the outline of a hand over the pads
+    with show=False, store the returned animation in a variable, otherwise Python deletes it before it plays
+    """
     frames = np.asarray(frames)
     if frames.ndim != 4 or frames.shape[1:] != FRAME_SHAPE or len(frames) == 0:
         raise ValueError(
@@ -25,6 +30,8 @@ def animate_recording(frames, fs, name=None, show=True):
     axes.axis("off")
     if name:
         axes.set_title(name)
+    if show_outline:
+        draw_hand_outline(axes)
 
     '''progress bar which is also a slider that can be dragged to travel through the video'''
     slider_axes = figure.add_axes([0.15, 0.09, 0.7, 0.04])
@@ -83,6 +90,22 @@ def animate_recording(frames, fs, name=None, show=True):
         plt.show()
 
     return heatmap_animation
+
+
+def draw_hand_outline(axes):
+    """Draw HAND_OUTLINE over an image made by pads_to_image. It never changes, so it is only drawn once."""
+    pad_height, pad_width = FRAME_SHAPE[1:]
+    points = np.array(HAND_OUTLINE)
+
+    # grid cells -> pixels. imshow puts the centre of the first pixel at 0,
+    # so the image's edge is at -0.5
+    x = points[:, 0] * pad_width - 0.5
+    y = points[:, 1] * pad_height - 0.5
+    axes.plot(x, y, color="black", linewidth=2)
+
+    # the fingertips and wrist go past the image, so make room for them (y is flipped: bottom first)
+    axes.set_xlim(x.min() - 1, len(VIZ_GRID[0]) * pad_width - 0.5)
+    axes.set_ylim(y.max() + 1, y.min() - 1)
 
 
 def visualize_pad_over_time(frames, fs, pad, adc_max=4095, save_path=None, show=True):
