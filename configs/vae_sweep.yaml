@@ -1,0 +1,94 @@
+# W&B sweep for the variational autoencoder (src/tactile/training/vae_train.py).
+#
+# Run from the repo root (data_dir is resolved relative to where the agent runs):
+#   wandb sweep configs/vae_sweep.yaml             # prints a sweep ID
+#   wandb agent --count 40 <entity>/tbp-ml-feedback/<sweep-id>   # stop after 40 runs
+#
+# Always pass --count: a random sweep never finishes by itself.
+#
+# Parameter names must match the keys train_vae() reads from run.config
+# (the fields of VAETrainConfig). Values set here override its defaults.
+
+program: src/tactile/training/vae_train.py
+project: tbp-ml-feedback
+name: vae-sweep
+
+# Random, not bayes like the MLP AE sweep. A smaller beta usually makes
+# reconstruction easier, so a bayes search on val_loss would drift towards small
+# betas. Random search tries the whole beta range evenly instead.
+method: random
+
+# The sweep values reach the run through wandb.init -> run.config, so no CLI
+# args are passed (the script's flags use hyphens and wouldn't match anyway).
+command:
+  - ${env}
+  - ${interpreter}
+  - ${program}
+
+# val_loss is only the reconstruction error (MSE), so it means the same thing
+# for every beta, and is the same measure the MLP AE sweep uses.
+# Don't use these instead:
+#   val_elbo_loss - is val_loss + beta * val_kl_loss, so beta changes the formula
+#   best_val_loss - can come from a warmup epoch, before beta reached its full value
+# val_loss ignores the KL side, so don't just take the lowest: see configs/README.md.
+metric:
+  name: val_loss
+  goal: minimize
+
+# No early_terminate (the MLP AE sweep has one): it would stop high-beta runs
+# just for having a higher val_loss, and those are part of the comparison.
+
+parameters:
+  # VAE only
+  # Weight of the KL term, which pulls the latent codes towards a standard normal.
+  # In a trial on generated data, 0.1 and above "collapsed": KL fell to almost 0
+  # and the model ignored its input. So 0.1 is the top of the range.
+  beta:
+    distribution: log_uniform_values
+    min: 0.0001
+    max: 0.1
+  # Epochs spent raising beta from near 0 to its full value (0 = no warmup), so the
+  # model can learn to reconstruct first. Must stay well below epochs.
+  kl_warmup_epochs:
+    values: [0, 5, 10]
+
+  # Architecture (same choices as the MLP AE sweep, so the models can be compared)
+  # Encoder layer sizes; the decoder uses them in reverse.
+  hidden_dims:
+    values:
+      - [256]
+      - [512]
+      - [256, 64]
+      - [512, 128]
+      - [1024, 256]
+      - [1024, 256, 64]
+  # How many numbers each 2000-sensor frame is squeezed into.
+  latent_dim:
+    values: [4, 8, 16, 32, 64]
+
+  # Optimisation (same ranges as the MLP AE sweep)
+  # Learning rate. Log scale, so 0.0001-0.001 is tried as often as 0.001-0.01.
+  lr:
+    distribution: log_uniform_values
+    min: 0.0001
+    max: 0.01
+  # Frames per training step.
+  batch_size:
+    values: [16, 32, 64, 128]
+  # Penalty on large weights, to reduce overfitting (0 = off).
+  weight_decay:
+    values: [0.0, 0.00001, 0.0001, 0.001]
+
+  # Fixed for every run, so runs are comparable
+  # Full passes over the training data.
+  epochs:
+    value: 40
+  # Folder holding the .npz recordings (subfolders are not searched).
+  data_dir:
+    value: data/basic
+  # Share of the recordings kept for validation.
+  val_fraction:
+    value: 0.2
+  # Same seed = same train/validation split and same random numbers.
+  seed:
+    value: 42
