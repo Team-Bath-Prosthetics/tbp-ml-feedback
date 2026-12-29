@@ -85,7 +85,7 @@ parameters:
     value: 40
   # Folder holding the .npz recordings (subfolders are not searched).
   data_dir:
-    value: data
+    value: data/basic
   # Share of the recordings kept for validation.
   val_fraction:
     value: 0.2
