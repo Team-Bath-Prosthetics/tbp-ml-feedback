@@ -1,19 +1,41 @@
-"""Validate tactile recordings and delegate persistence to the shared format API.
+"""Generate synthetic tactile recordings and delegate persistence to the shared format API.
 
 The repository's :mod:`tactile.data_format` owns the on-disk NPZ schema.
 This module deliberately does not write NPZ archives itself.
 """
 
+#TODO: dataset generator fails when fs > frames
+
+from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 import numpy as np
 
 from tactile import data_format
+from tactile.data_format import ADC_MAX, DEFAULT_FS, FRAME_SHAPE
+from tactile.hand_layout import NUM_PADS, Pad
+
+
+@dataclass(frozen=True)
+class ContactEvent:
+    """One smooth pressure patch, with times in seconds and size in sensor cells."""
+
+    pad: Pad
+    start: float
+    duration: float
+    intensity: float # peak ADC-count (0..ADC_MAX)
+    size: float = 1.5 # standard deviation of the Gaussian patch, how quickly the gaussian smooths out to 0
+    center: tuple[float, float] | None = None
+    contact_type: str = "hold"
+    end_center: tuple[float, float] | None = None
+    rotation_degrees: float = 360.0
+    rotation_radius: float = 2.0
+    pressure_profile: str = "hold"
 
 
 class DatasetGenerator:
-    """Prepare and save recordings from tactile sensors.
+    """Generate, validate, and save tactile recordings.
 
     Parameters
     ----------
@@ -32,6 +54,181 @@ class DatasetGenerator:
             raise ValueError("adc_max must be between 0 and 65535")
         self.frame_shape = frame_shape
         self.adc_max = adc_max
+
+    def _synthesize(
+        self,
+        num_frames: int,
+        *, # pass by name explicitly
+        fs: float,
+        events: Sequence[ContactEvent] | None,
+        seed: int | None,
+        noise_std: float,
+    ) -> tuple[np.ndarray, tuple[ContactEvent, ...]]:
+        if not isinstance(num_frames, int) or isinstance(num_frames, bool) or num_frames <= 0:
+            raise ValueError("num_frames must be a positive integer")
+        if not isinstance(fs, (int, float)) or not np.isfinite(fs) or fs <= 0:
+            raise ValueError("fs must be a positive, finite sampling rate")
+        if not isinstance(noise_std, (int, float)) or not np.isfinite(noise_std) or noise_std < 0:
+            raise ValueError("noise_std must be a finite, non-negative value")
+
+        frame_shape = self.frame_shape or FRAME_SHAPE
+        if len(frame_shape) != 3 or frame_shape[0] != NUM_PADS:
+            raise ValueError(f"simulation requires frame_shape ( {NUM_PADS}, height, width )")
+        _, height, width = frame_shape
+        rng = np.random.default_rng(seed)
+        recording_duration = num_frames / fs # time of recording in seconds
+
+        resolved_events = tuple(events or ())
+
+        rows, columns = np.mgrid[0:height, 0:width] # used later when calculating pressure 
+        times = np.arange(num_frames, dtype=np.float64) / fs # time array [0.00, 0.01, 0.02, ..., recording_duration]
+        frames = rng.normal(0.0, noise_std, size=(num_frames, *frame_shape)) # recording array filled with Gaussian noise
+
+        normalized_events = [] # stores the cleaned-up event (e.g. corrects missing center-values)
+        for event in resolved_events:
+            if not isinstance(event, ContactEvent):
+                raise TypeError("events must contain ContactEvent values")
+            try:
+                pad = Pad(event.pad)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"invalid pad in contact event: {event.pad!r}") from exc
+            values = (event.start, event.duration, event.intensity, event.size)
+            if not all(np.isfinite(value) for value in values):
+                raise ValueError("contact event values must be finite")
+            if event.start < 0 or event.start >= recording_duration:
+                raise ValueError("contact event start must fall within the recording")
+            if event.duration <= 0 or event.intensity < 0 or event.size <= 0:
+                raise ValueError("event duration and size must be positive; intensity cannot be negative")
+            if event.contact_type not in {"hold", "sliding", "rotation"}:
+                raise ValueError("contact_type must be 'hold', 'sliding', or 'rotation'")
+            if event.pressure_profile not in {"hold", "tapping", "pressing", "easing"}:
+                raise ValueError("pressure_profile must be 'hold', 'tapping', 'pressing', or 'easing'")
+
+            center = event.center or ((height - 1) / 2, (width - 1) / 2) # if nothing is passed as event.center then default to pad middle position
+            if len(center) != 2 or not all(np.isfinite(value) for value in center):
+                raise ValueError("event center must contain finite row and column coordinates")
+            center_row, center_column = center
+            if not (0 <= center_row < height and 0 <= center_column < width):
+                raise ValueError("event center must lie within the sensor grid")
+
+            if event.contact_type == "sliding":
+                if event.end_center is None:
+                    raise ValueError("sliding contact events require end_center")
+                if len(event.end_center) != 2 or not all(np.isfinite(value) for value in event.end_center):
+                    raise ValueError("end_center must contain finite row and column coordinates")
+                end_row, end_column = event.end_center
+                if not (0 <= end_row < height and 0 <= end_column < width):
+                    raise ValueError("end_center must lie within the sensor grid")
+
+            if event.contact_type == "rotation":
+                if not np.isfinite(event.rotation_degrees):
+                    raise ValueError("rotation_degrees must be finite")
+                if not np.isfinite(event.rotation_radius) or event.rotation_radius < 0:
+                    raise ValueError("rotation_radius must be finite and non-negative")
+
+            event_end = event.start + event.duration
+            active = (times >= event.start) & (times < event_end) # mask e.g. [False, False, True, True, ... False] where the event can be active
+            active_times = times[active] # get the actual times where the event is active, e.g. [0.02, 0.03, 0.04, ...]
+            if active_times.size:
+                progress = (active_times - event.start) / event.duration
+                if event.pressure_profile == "hold":
+                    ramp = min(event.duration * 0.2, 0.1)
+                    envelope = np.clip(
+                        np.minimum(active_times - event.start, event_end - active_times) / ramp,
+                        0.0,
+                        1.0,
+                    )
+                elif event.pressure_profile == "tapping":
+                    envelope = np.sin(np.pi * progress)
+                elif event.pressure_profile == "pressing":
+                    envelope = progress
+                else:
+                    envelope = 1.0 - progress
+
+                if event.contact_type == "hold":
+                    patch_rows = np.full(progress.shape, center_row) # e.g. [center_row, center_row, center_row, center_row, center_row]
+                    patch_columns = np.full(progress.shape, center_column)
+                elif event.contact_type == "sliding":
+                    patch_rows = center_row + progress * (end_row - center_row)
+                    patch_columns = center_column + progress * (end_column - center_column)
+                else:
+                    angles = progress * np.deg2rad(event.rotation_degrees)
+                    patch_rows = center_row + event.rotation_radius * np.sin(angles)
+                    patch_columns = center_column + event.rotation_radius * np.cos(angles)
+
+                if np.any(patch_rows < 0) or np.any(patch_rows >= height):
+                    raise ValueError("rotation path must lie within the sensor grid")
+                if np.any(patch_columns < 0) or np.any(patch_columns >= width):
+                    raise ValueError("rotation path must lie within the sensor grid")
+
+                for active_position, frame_index in enumerate(active.nonzero()[0]):
+                    patch_row = patch_rows[active_position]
+                    patch_column = patch_columns[active_position]
+                    pressure = np.exp(
+                        -((rows - patch_row) ** 2 + (columns - patch_column) ** 2)
+                        / (2.0 * event.size**2)
+                    )
+                    frames[frame_index, int(pad)] += event.intensity * envelope[active_position] * pressure
+
+            normalized_events.append( # store the cleaned-up event
+                ContactEvent(
+                    pad=pad,
+                    start=float(event.start),
+                    duration=float(event.duration),
+                    intensity=float(event.intensity),
+                    size=float(event.size),
+                    center=(float(center_row), float(center_column)),
+                    contact_type=event.contact_type,
+                    end_center=(float(event.end_center[0]), float(event.end_center[1])) if event.end_center is not None else None,
+                    rotation_degrees=float(event.rotation_degrees),
+                    rotation_radius=float(event.rotation_radius),
+                    pressure_profile=event.pressure_profile,
+                )
+            )
+
+        quantized = np.clip(np.rint(frames), 0, self.adc_max).astype(np.uint16)
+        return quantized, tuple(normalized_events)
+
+    def generate_data(
+        self,
+        num_frames: int,
+        *,
+        fs: float = DEFAULT_FS,
+        events: Sequence[ContactEvent] | None = None,
+        seed: int | None = None,
+        noise_std: float = 2.0,
+        path: str | Path | None = None,
+        meta: Mapping[str, Any] | None = None,
+    ) -> np.ndarray:
+        """Generate frames and optionally save them to ``path``.
+
+        Events are supplied explicitly as ``ContactEvent`` values. For random
+        events, use ``generate_random_events`` before calling this method.
+        """
+        if meta is not None and not isinstance(meta, Mapping):
+            raise TypeError("meta must be a mapping or None")
+        frames, resolved_events = self._synthesize(
+            num_frames,
+            fs=fs,
+            events=events,
+            seed=seed,
+            noise_std=noise_std,
+        )
+        if path is not None:
+            settings = {
+                "generator": "synthetic_contact_v1",
+                "seed": seed,
+                "num_frames": num_frames,
+                "fs": float(fs),
+                "noise_std": float(noise_std),
+                "events": [
+                    {**asdict(event), "pad": event.pad.name}
+                    for event in resolved_events
+                ],
+            }
+            recording_meta = {**(dict(meta) if meta is not None else {}), **settings}
+            self.save_dataset(frames, path, fs=fs, meta=recording_meta)
+        return frames
 
     def validate_frames(self, frames: np.ndarray) -> np.ndarray:
         """Return validated uint16 frames without silently clipping readings.
@@ -56,13 +253,12 @@ class DatasetGenerator:
         frames: np.ndarray,
         path: str | Path,
         *,
-        fs: float = 30.0,
+        fs: float = DEFAULT_FS,
         meta: Mapping[str, Any] | None = None,
     ) -> None:
         """Save frames using the repository-wide ``save_recording`` API.
 
-        ``fs`` is the recording frequency in Hz. The Week 1 brief uses 30 Hz;
-        the repository's generic default is 100 Hz, so specify it explicitly.
+        ``fs`` is the recording frequency in Hz (100 Hz by default).
         ``meta`` is passed through to the shared writer for JSON encoding.
 
         Note: as of Week 1, ``data_format.save_recording`` is an unfinished
@@ -75,3 +271,8 @@ class DatasetGenerator:
             raise TypeError("meta must be a mapping or None")
         validated = self.validate_frames(frames)
         data_format.save_recording(path, validated, fs=float(fs), meta=dict(meta) if meta is not None else None)
+
+if __name__ == "__main__":
+    gen = DatasetGenerator((20, 10, 10))
+    events = [ContactEvent(1, 0.1, 5, 4000, size=2), ContactEvent(2, 0.1, 5, 4000, size=2), ContactEvent(3, 0.1, 5, 4000, size=2)]
+    gen.generate_data(100, path="testDs.npz", events=events)
